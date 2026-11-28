@@ -8,7 +8,7 @@ import { ProviderError } from "./http.js";
 export interface AudioInput {
   wavPath: string;
   info: WavInfo;
-  /** Silence spans (pauses to cut at, and to trim segment edges), computed once on first use. */ 
+  /** Silence spans (pauses to cut at, and to trim segment edges), computed once on first use. */
   silences: () => Promise<SilenceSpan[]>;
   /**
    * Spans quiet enough that no speech can be in them, a much stricter test
