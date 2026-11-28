@@ -2,6 +2,7 @@ import { readFile } from "node:fs/promises";
 import { BYTES_PER_SECOND, detectSilences, measureMeanVolume, readWavSlice, silenceThresholds, throwIfAborted, type WavInfo } from "../audio.js";
 import { mergePieces, planChunks, speechSecIn, trimToSpeech, type ChunkPlan, type RelativeSegment, type SilenceSpan } from "../chunking.js";
 import type { TranscriptGap, TranscriptSegment } from "../types.js";
+import { ProviderError } from "./http.js";
 
 /** What every engine is handed: the extracted 16 kHz mono WAV and a way to find its silences. */
 export interface AudioInput {
@@ -107,9 +108,47 @@ export function pieceGap(p: ChunkPlan, reason: string): TranscriptGap {
 }
 
 /**
+ * HTTP statuses that mean a setting is wrong (the key, the endpoint or model,
+ * the upload size), so every later piece would fail the same way and the run
+ * stops at once. Any other failed piece is a gap and the run goes on; 400, 402
+ * and 429 are among those, since each can hit one piece (audio the provider
+ * refuses, a quota that runs out mid-way) while the pieces already done are
+ * worth keeping. If they hit every piece, the run still rejects (see below).
+ */
+export const STOP_RUN_STATUSES: ReadonlySet<number> = new Set([401, 403, 404, 413]);
+
+/**
+ * How many pieces in a row may fail without any HTTP answer (host unreachable,
+ * timeout, connection cut) before the rest are left unsent. Each such failure
+ * can take minutes to arrive, and three in a row mean the connection or host is
+ * down rather than one piece being bad. The unsent pieces become gaps, so the
+ * finished ones are kept.
+ */
+export const MAX_CONSECUTIVE_NO_ANSWER = 3;
+
+/**
+ * Whether a failed piece is only that piece's problem. Only a ProviderError
+ * qualifies: a cancel, a status that points at a wrong setting, and anything
+ * that is not a provider failure (a bug in this code, a disk error reading the
+ * piece) must not be turned into a quiet gap.
+ */
+export function isPieceFailure(err: unknown): err is ProviderError {
+  return err instanceof ProviderError && !(err.status !== undefined && STOP_RUN_STATUSES.has(err.status));
+}
+
+/**
  * Send the audio to a provider in pieces small enough for its upload limit,
  * cut in silences, one piece at a time, and merge the results. A piece with
  * no speech at all is not sent and is reported as a gap.
+ *
+ * A piece the provider fails on (a 5xx, a timeout, a cut-off or badly shaped
+ * answer) is also a gap, with the reason, and the other pieces still count,
+ * as with the on-device engine. The run rejects instead on cancel, on a status
+ * in STOP_RUN_STATUSES, and, with the first error, when every piece that was
+ * sent failed. After MAX_CONSECUTIVE_NO_ANSWER failures in a row with no HTTP
+ * answer, the pieces not yet sent are reported as gaps without being sent.
+ * ProviderError messages carry no key and no response body, so the gap reason
+ * is safe to show.
  */
 export async function runInPieces(
   input: AudioInput,
@@ -123,6 +162,9 @@ export async function runInPieces(
   const pieces: Array<{ plan: (typeof plan)[number]; segments: RelativeSegment[] }> = [];
   const gaps: TranscriptGap[] = [];
   let language: string | undefined;
+  let firstError: ProviderError | undefined;
+  let noAnswerInARow = 0;
+  let unsentReason: string | undefined;
   for (const [i, p] of plan.entries()) {
     throwIfAborted(input.signal);
     if (skip.has(p.index)) {
@@ -130,13 +172,33 @@ export async function runInPieces(
       input.onProgress?.((i + 1) / plan.length);
       continue;
     }
+    if (unsentReason) {
+      gaps.push(pieceGap(p, unsentReason));
+      input.onProgress?.((i + 1) / plan.length);
+      continue;
+    }
     const wav =
       plan.length === 1 ? await readFile(input.wavPath) : await readWavSlice(input.wavPath, input.info, p.extractStartSec, p.extractDurSec);
-    const out = await run(wav, p.extractDurSec);
-    language ??= out.language;
-    pieces.push({ plan: p, segments: out.segments });
+    try {
+      const out = await run(wav, p.extractDurSec);
+      language ??= out.language;
+      pieces.push({ plan: p, segments: out.segments });
+      noAnswerInARow = 0;
+    } catch (err) {
+      // A cancel, a wrong setting or a bug is not this piece's problem alone.
+      if (input.signal?.aborted || !isPieceFailure(err)) throw err;
+      firstError ??= err;
+      gaps.push(pieceGap(p, `could not transcribe this part: ${err.message}`));
+      noAnswerInARow = err.status === undefined ? noAnswerInARow + 1 : 0;
+      if (noAnswerInARow >= MAX_CONSECUTIVE_NO_ANSWER) {
+        unsentReason = `not sent: ${noAnswerInARow} parts in a row got no answer from ${err.provider}`;
+      }
+    }
     input.onProgress?.((i + 1) / plan.length);
   }
+  // Every piece that was sent failed (a failure is only recorded for a sent piece):
+  // the problem is not one piece's, so reject with the first error.
+  if (firstError && pieces.length === 0) throw firstError;
   return { segments: mergePieces(pieces), language, gaps };
 }
 
